@@ -292,8 +292,66 @@
     var r = await db.from('messages').select('id', { count: 'exact', head: true }).eq('recipient', me.id).is('read_at', null).eq('hidden_by_recipient', false);
     return r.error ? 0 : (r.count || 0);
   }
+  // ---------- Notifications ----------
+  // A bell in the top bar: likes on your entries and comments, comments on your entries, and friend requests.
+  function postHref(p, hash) {
+    if (!p) return '#';
+    return (p.character_id ? cLink(p.character_id) : uLink((p._author || {}).username || '')) + hash;
+  }
+  async function notifBell(nav) {
+    var btn = el('button', { type: 'button', class: 'os-bell', 'aria-haspopup': 'true', 'aria-expanded': 'false', title: 'Notifications' }, [el('span', { 'aria-hidden': 'true', text: '🔔' }), el('span', { class: 'visually-hidden', text: 'Notifications' })]);
+    var panel = el('div', { class: 'os-notes', hidden: true, role: 'region', 'aria-label': 'Notifications' });
+    var wrap = el('span', { class: 'os-bellwrap' }, [btn, panel]);
+    nav.appendChild(wrap);
+    var rows = [], reqs = 0;
+    async function load() {
+      try {
+        var r = await db.from('notifications').select('*').eq('recipient', me.id).order('created_at', { ascending: false }).limit(40);
+        rows = r.data || [];
+        var fr = await db.from('friendships').select('requester', { count: 'exact', head: true }).eq('addressee', me.id).eq('status', 'pending');
+        reqs = fr.count || 0;
+      } catch (e) { rows = []; }
+      var n = rows.filter(function (x) { return !x.seen; }).length + reqs, old = btn.querySelector('.os-badge');
+      if (old) old.remove();
+      if (n) btn.appendChild(el('span', { class: 'os-badge', text: n > 99 ? '99+' : String(n), 'aria-label': n + ' new' }));
+    }
+    async function draw() {
+      panel.textContent = '';
+      panel.appendChild(el('div', { class: 'os-notes-head' }, [el('strong', { text: 'Notifications' }), rows.length ? el('button', { type: 'button', class: 'os-link-btn', text: 'Clear all', onclick: async function () {
+        if (!confirm('Clear all your notifications?')) return;
+        try { await must(db.from('notifications').delete().eq('recipient', me.id)); rows = []; draw(); load(); } catch (e) { alert(oops(e)); }
+      } }) : null]));
+      if (reqs) panel.appendChild(el('a', { class: 'os-note new', href: 'index.html' }, ['You have ' + reqs + ' friend request' + (reqs === 1 ? '' : 's') + ' waiting.']));
+      if (!rows.length && !reqs) { panel.appendChild(el('p', { class: 'os-hint', text: 'Nothing new. Likes, comments and friend requests show up here.' })); return; }
+      var pids = rows.map(function (x) { return x.post_id; }).filter(Boolean), posts = {};
+      if (pids.length) ((await db.from('posts').select('id, title, author, character_id').in('id', pids)).data || []).forEach(function (p) { posts[p.id] = p; });
+      var people = await profilesById(rows.map(function (x) { return x.actor; }).concat(Object.keys(posts).map(function (k) { return posts[k].author; })));
+      Object.keys(posts).forEach(function (k) { posts[k]._author = people[posts[k].author]; });
+      rows.forEach(function (x) {
+        var p = posts[x.post_id], who = (people[x.actor] || {}).username || 'Someone', t = p ? '"' + p.title + '"' : 'your entry';
+        var text = x.kind === 'post_like' ? ' liked your blog entry ' + t : x.kind === 'comment' ? ' commented on ' + t : ' liked your comment on ' + t;
+        var hash = x.comment_id ? '#comment-' + x.comment_id : '#post-' + x.post_id;
+        panel.appendChild(el('a', { class: 'os-note' + (x.seen ? '' : ' new'), href: postHref(p, hash) }, [el('strong', { text: who }), text, el('small', { text: when(x.created_at) })]));
+      });
+    }
+    btn.addEventListener('click', async function (e) {
+      e.stopPropagation();
+      var open = panel.hidden;
+      panel.hidden = !open; btn.setAttribute('aria-expanded', String(open));
+      if (!open) return;
+      await draw();
+      if (rows.some(function (x) { return !x.seen; })) {
+        try { await db.from('notifications').update({ seen: true }).eq('recipient', me.id).eq('seen', false); } catch (e2) {}
+        rows.forEach(function (x) { x.seen = true; });
+        var bd = btn.querySelector('.os-badge'); if (bd) { if (reqs) bd.textContent = String(reqs); else bd.remove(); }
+      }
+    });
+    document.addEventListener('click', function (e) { if (!wrap.contains(e.target)) { panel.hidden = true; btn.setAttribute('aria-expanded', 'false'); } });
+    document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && !panel.hidden) { panel.hidden = true; btn.setAttribute('aria-expanded', 'false'); btn.focus(); } });
+    await load();
+  }
   async function shell() {
-    var addr = { home: '', user: 'profile', char: 'character', edit: 'edit', mail: 'mail', faq: 'faq' }[page] || '';
+    var addr = { home: '', user: 'profile', char: 'character', edit: 'edit', mail: 'mail', faq: 'faq', media: 'media' }[page] || '';
     var links = [['home', 'Home', 'index.html']];
     if (me) links.push(['user', 'My Page', uLink(me.username)], ['mail', 'Mail', 'messages.html'], ['edit', 'Edit Page', 'edit.html']);
     else links.push(['login', 'Log In', '../account/index.html?next=ourspace/index.html']);
@@ -325,6 +383,7 @@
       el('a', { href: 'https://github.com/JohnGWebDev/Background-Textures', text: 'Background-Textures' }), ' by John Galiszewski (MIT). Music by Juhani Junkala (CC0). Songs in Requests and players’ uploads belong to their artists.']));
     var n = await unread();
     if (n) $('mail-link').appendChild(el('span', { class: 'os-badge', text: String(n), 'aria-label': n + ' unread' }));
+    if (me) notifBell(nav).catch(function () {});
   }
 
   // ---------- data ----------
@@ -429,8 +488,126 @@
       inner.push(f);
     }
     if (!posts.length) inner.push(el('p', { class: 'os-hint', text: 'No blog entries yet.' }));
-    posts.forEach(function (p) { inner.push(postArticle(p, { mine: mine })); });
+    var S = await socialFor(posts);
+    posts.forEach(function (p) { inner.push(postArticle(p, { mine: mine, social: S })); });
     return box(title, inner, 'orange os-blog');
+  }
+
+  // ---------- Likes and comments ----------
+  // Loads the likes and comments for a list of entries in a few queries, so each entry can draw them.
+  async function socialFor(posts) {
+    var ids = posts.map(function (p) { return p.id; }), S = { likes: {}, comments: {}, clikes: {}, who: {}, chars: {}, pages: {} };
+    if (!ids.length) return S;
+    try {
+      var lk = (await db.from('post_likes').select('post_id, player').in('post_id', ids)).data || [];
+      var cm = (await db.from('post_comments').select('*').in('post_id', ids).order('created_at', { ascending: true })).data || [];
+      var cids = cm.map(function (c) { return c.id; });
+      var cl = cids.length ? ((await db.from('comment_likes').select('comment_id, player').in('comment_id', cids)).data || []) : [];
+      lk.forEach(function (l) { (S.likes[l.post_id] = S.likes[l.post_id] || []).push(l.player); });
+      cm.forEach(function (c) { (S.comments[c.post_id] = S.comments[c.post_id] || []).push(c); });
+      cl.forEach(function (l) { (S.clikes[l.comment_id] = S.clikes[l.comment_id] || []).push(l.player); });
+      S.who = await profilesById(cm.map(function (c) { return c.author; }).concat(lk.map(function (l) { return l.player; }), cl.map(function (l) { return l.player; })));
+      S.chars = await charPages(cm.map(function (c) { return c.character_id; }));
+      S.pages = await playerPages(cm.map(function (c) { return c.author; }));
+    } catch (e) {}
+    return S;
+  }
+  var myCharsP = null;
+  function myChars() {
+    if (!me) return Promise.resolve([]);
+    if (!myCharsP) myCharsP = db.from('character_pages').select('id, name').eq('owner', me.id).order('name').then(function (r) { return r.data || []; }, function () { return []; });
+    return myCharsP;
+  }
+  // a ♥ button with its count; clicking the count lists who liked it
+  function likeButton(table, key, id, players, who, label) {
+    var list = (players || []).slice(), wrap = el('span', { class: 'os-like' }), names = el('span', { class: 'os-like-who', hidden: true });
+    function draw() {
+      var liked = !!me && list.indexOf(me.id) >= 0;
+      wrap.textContent = '';
+      var b = el('button', { type: 'button', class: 'os-like-btn' + (liked ? ' on' : ''), 'aria-pressed': String(liked), title: me ? (liked ? 'Take back your like' : 'Like this ' + label) : 'Log in to like things', text: (liked ? '♥' : '♡') + ' Like', disabled: !me ? true : null, onclick: toggle });
+      wrap.appendChild(b);
+      if (list.length) wrap.appendChild(el('button', { type: 'button', class: 'os-like-count', 'aria-expanded': String(!names.hidden), title: 'See who liked this', text: String(list.length), onclick: function () { names.hidden = !names.hidden; draw(); } }));
+      names.textContent = list.length ? 'Liked by ' : '';
+      list.forEach(function (pid, i) { var u = who[pid]; names.appendChild(u ? el('a', { href: uLink(u.username), text: u.username }) : document.createTextNode('someone')); if (i < list.length - 1) names.appendChild(document.createTextNode(', ')); });
+      if (!list.length) names.hidden = true;
+      wrap.appendChild(names);
+    }
+    async function toggle() {
+      var liked = list.indexOf(me.id) >= 0, row = {}; row[key] = id;
+      try {
+        if (liked) { await must(db.from(table).delete().eq(key, id).eq('player', me.id)); list = list.filter(function (x) { return x !== me.id; }); }
+        else { await must(db.from(table).insert(row)); list.push(me.id); who[me.id] = who[me.id] || { username: me.username }; }
+        draw();
+      } catch (e) { alert(oops(e)); }
+    }
+    draw();
+    return wrap;
+  }
+  function commentsBlock(p, S, open) {
+    var list = (S.comments[p.id] || []).slice(), wrap = el('div', { class: 'os-social' }), body = el('div', { class: 'os-comments', hidden: !open });
+    var toggleBtn = el('button', { type: 'button', class: 'os-more os-com-toggle', onclick: function () { body.hidden = !body.hidden; drawToggle(); if (!body.hidden) { var t = body.querySelector('textarea'); if (t) t.focus(); } } });
+    function drawToggle() { toggleBtn.textContent = 'Comments (' + list.length + ')'; toggleBtn.setAttribute('aria-expanded', String(!body.hidden)); }
+    function byline(c) {
+      var cp = c.character_id && S.chars[c.character_id], u = S.who[c.author];
+      if (cp) return el('a', { href: cLink(c.character_id), text: cp.name });
+      return u ? el('a', { href: uLink(u.username), text: u.username }) : el('span', { text: 'someone' });
+    }
+    function drawComment(c) {
+      var row = el('div', { class: 'os-comment', id: 'comment-' + c.id }), editing = false;
+      function draw() {
+        row.textContent = '';
+        var cp = c.character_id && S.chars[c.character_id], u = S.who[c.author];
+        row.appendChild(el('div', { class: 'os-comment-pic' }, [pic(cp ? cp.pic_url : (S.pages[c.author] || {}).pic_url, cp ? cp.name : u ? u.username : '')]));
+        var main2 = el('div', { class: 'os-comment-main' });
+        main2.appendChild(el('div', { class: 'when' }, [byline(c), ', ' + when(c.created_at) + (c.edited_at ? ' (edited)' : '')]));
+        if (editing) {
+          var ta = el('textarea', { maxlength: '2000', 'aria-label': 'Edit your comment' }); ta.value = c.body;
+          main2.appendChild(el('form', { class: 'os-form', onsubmit: async function (ev) {
+            ev.preventDefault(); var t = ta.value.trim(); if (!t) return;
+            try { var r = await must(db.from('post_comments').update({ body: t }).eq('id', c.id).select('*').single()); if (r) c = r; editing = false; draw(); } catch (e) { alert(oops(e)); }
+          } }, [ta, el('div', {}, [el('button', { class: 'os-btn go', type: 'submit', text: 'Save' }), ' ', el('button', { class: 'os-btn', type: 'button', text: 'Cancel', onclick: function () { editing = false; draw(); } })])]));
+          row.appendChild(main2); ta.focus(); return;
+        }
+        main2.appendChild(el('div', { class: 'body', text: c.body }));
+        var tools = el('div', { class: 'os-comment-tools' }, [likeButton('comment_likes', 'comment_id', c.id, S.clikes[c.id], S.who, 'comment')]);
+        if (me && c.author === me.id) tools.appendChild(el('button', { type: 'button', class: 'os-link-btn', text: 'Edit', onclick: function () { editing = true; draw(); } }));
+        if (me && (c.author === me.id || p.author === me.id)) tools.appendChild(el('button', { type: 'button', class: 'os-link-btn danger', text: 'Delete', onclick: async function () {
+          if (!confirm('Delete this comment?')) return;
+          try { await must(db.from('post_comments').delete().eq('id', c.id)); list = list.filter(function (x) { return x.id !== c.id; }); row.remove(); drawToggle(); } catch (e) { alert(oops(e)); }
+        } }));
+        main2.appendChild(tools);
+        row.appendChild(main2);
+      }
+      draw();
+      return row;
+    }
+    var listEl = el('div', { class: 'os-comment-list' });
+    list.forEach(function (c) { listEl.appendChild(drawComment(c)); });
+    body.appendChild(listEl);
+    if (me) {
+      var ta = el('textarea', { maxlength: '2000', placeholder: 'Write a comment...', 'aria-label': 'Write a comment' });
+      var as = el('select', { 'aria-label': 'Comment as' }, [el('option', { value: '', text: 'as ' + me.username })]);
+      myChars().then(function (cs) { cs.forEach(function (c) { as.appendChild(el('option', { value: c.id, text: 'as ' + c.name })); }); as.hidden = !cs.length; });
+      var msg = el('p', { class: 'os-msg', role: 'alert' });
+      var f = el('form', { class: 'os-form os-comment-form' }, [ta, el('div', { class: 'os-comment-send' }, [as, el('button', { class: 'os-btn go', type: 'submit', text: 'Post Comment' })]), msg]);
+      f.addEventListener('submit', async function (ev) {
+        ev.preventDefault(); var t = ta.value.trim(); if (!t) return;
+        var btn = f.querySelector('button[type=submit]'); btn.disabled = true;
+        try {
+          var row = { post_id: p.id, body: t }; if (as.value) row.character_id = as.value;
+          var c = await must(db.from('post_comments').insert(row).select('*').single());
+          S.who[me.id] = S.who[me.id] || { username: me.username };
+          if (c.character_id && !S.chars[c.character_id]) Object.assign(S.chars, await charPages([c.character_id]));
+          list.push(c); listEl.appendChild(drawComment(c)); ta.value = ''; msg.textContent = ''; drawToggle();
+        } catch (e) { msg.textContent = oops(e); msg.classList.add('err'); }
+        btn.disabled = false;
+      });
+      body.appendChild(f);
+    } else body.appendChild(el('p', { class: 'os-hint' }, [el('a', { href: '../account/index.html?next=ourspace/index.html', text: 'Log in' }), ' to like and comment.']));
+    drawToggle();
+    wrap.appendChild(el('div', { class: 'os-social-bar' }, [likeButton('post_likes', 'post_id', p.id, S.likes[p.id], S.who, 'entry'), toggleBtn]));
+    wrap.appendChild(body);
+    return wrap;
   }
 
   // One blog entry. Long entries can be cut short with Read More (opts.clamp), the author can edit or
@@ -439,7 +616,7 @@
   var CLAMP = 400;
   function postArticle(p, opts) {
     opts = opts || {};
-    var art = el('article', { class: 'os-post' }), open = false, editing = false;
+    var art = el('article', { class: 'os-post', id: 'post-' + p.id }), open = false, editing = false, social = null;
     function whenLine() {
       var bits = [];
       if (opts.by) bits.push('by ', opts.by, ', ');
@@ -480,6 +657,7 @@
       } }));
       var pics = postPics(p); if (pics) art.appendChild(pics);
       art.appendChild(h.panel);
+      if (opts.social) { if (!social) social = commentsBlock(p, opts.social, location.hash === '#post-' + p.id || /^#comment-/.test(location.hash) && (opts.social.comments[p.id] || []).some(function (c) { return location.hash === '#comment-' + c.id; })); art.appendChild(social); }
       if (opts.mine) art.appendChild(el('div', { class: 'os-post-tools' }, [
         el('button', { class: 'os-btn', type: 'button', text: 'Edit', onclick: function () { editing = true; render(); var t = art.querySelector('textarea'); if (t) t.focus(); } }),
         el('button', { class: 'os-btn danger', type: 'button', text: 'Delete', onclick: async function () {
@@ -638,10 +816,10 @@
     right.appendChild(await top8Box('Recently Updated Characters', chars.map(function (c) { return { t: 'c', id: c.id }; }), 'No characters yet.'));
     var posts = await must(db.from('posts').select('*').order('created_at', { ascending: false }).limit(10));
     var who = await profilesById(posts.map(function (p) { return p.author; })), cps = await charPages(posts.map(function (p) { return p.character_id; }));
-    var pl = [];
+    var pl = [], S = await socialFor(posts);
     posts.forEach(function (p) {
       var by = p.character_id && cps[p.character_id] ? el('a', { href: cLink(p.character_id), text: cps[p.character_id].name }) : who[p.author] ? el('a', { href: uLink(who[p.author].username), text: who[p.author].username }) : 'someone';
-      pl.push(postArticle(p, { by: by, clamp: true, mine: !!(me && p.author === me.id) }));
+      pl.push(postArticle(p, { by: by, clamp: true, mine: !!(me && p.author === me.id), social: S }));
     });
     right.appendChild(box('Latest Blog Entries', pl.length ? pl : [el('p', { class: 'os-hint', text: 'No blog entries yet.' })], 'orange'));
   }
@@ -709,7 +887,7 @@
     main.appendChild(el('div', { class: 'os-cols' }, [left, right]));
     left.appendChild(el('section', { class: 'os-box' }, [el('div', { class: 'in' }, [
       el('h1', { class: 'os-name', text: pg.display_name || prof.username }),
-      el('div', { class: 'os-profile' }, [pic(pg.pic_url, prof.username), el('div', {}, [
+      el('div', { class: 'os-profile' }, [el('a', { href: mediaLink(prof.username), class: 'os-pic-link', title: 'See ' + prof.username + '’s media' }, [pic(pg.pic_url, prof.username)]), el('div', {}, [
         pg.tagline ? el('p', { class: 'os-tag', text: '"' + pg.tagline + '"' }) : null,
         pg.mood ? el('p', { class: 'os-meta' }, [el('strong', { text: 'Mood: ' }), pg.mood]) : null,
         el('p', { class: 'os-meta', text: '@' + prof.username }),
@@ -720,12 +898,12 @@
       mine ? el('a', { class: 'os-btn go', href: 'edit.html', text: 'Edit My Page' }) : friendButtons(prof.id, rel, 'messages.html?to=' + encodeURIComponent(prof.username)),
       !mine && me ? borrowBtn(pg.theme) : null
     ])]));
-    left.appendChild(await mediaBox(prof.username + '’s Media', prof.id, null, pg.theme));
     var sbx = songBox(pg.theme, pg.display_name || prof.username) || radioBox(); if (sbx) left.appendChild(sbx);
     left.appendChild(box(prof.username + '’s Interests', [infoTable([['General', it.general], ['Music', it.music], ['Heroes', it.heroes], ['Games', it.games], ['Groups', it.groups]])]));
     var cl = el('ul', { class: 'os-list' });
     chars.forEach(function (c) { cl.appendChild(el('li', {}, [el('a', { href: cLink(c.id), text: c.name }), c.tagline ? el('span', { class: 'os-hint', text: c.tagline }) : null])); });
     left.appendChild(box(prof.username + '’s Characters', cl.children.length ? [cl] : [el('p', { class: 'os-hint', text: mine ? 'Make a character in the Forge and it shows up here.' : 'No characters yet.' })]));
+    left.appendChild(await mediaBox(prof.username + '’s Media', prof.id, null, pg.theme, prof.username));
 
     right.appendChild(box('About Me', [el('div', { class: 'os-post' }, [el('div', { class: 'body', text: pg.about || (mine ? 'Tell people about yourself on the Edit page.' : '') })]),
       pg.who_to_meet ? el('h3', { text: 'Who I’d like to meet' }) : null, pg.who_to_meet ? el('div', { class: 'body', style: 'white-space:pre-wrap', text: pg.who_to_meet }) : null], 'orange'));
@@ -740,7 +918,7 @@
   // Everything a person (or one of their characters) has uploaded that the viewer is allowed to see, newest first:
   // profile pictures, background pictures, pictures from blog entries the viewer can read, and (on player pages) their songs.
   function picBase() { return db.storage.from('ourspace').getPublicUrl('x').data.publicUrl.replace(/x$/, ''); }
-  async function mediaBox(title, ownerId, charId, theme) {
+  async function mediaItems(ownerId, charId, theme) {
     var items = [], base = picBase(), bgNow = theme && theme.bgImage;
     try {
       var r = await db.storage.from('ourspace').list(ownerId, { limit: 300, sortBy: { column: 'created_at', order: 'desc' } });
@@ -752,10 +930,11 @@
       });
     } catch (e) {}
     try {
-      var q = db.from('posts').select('id, title, images, created_at').eq('author', ownerId).order('created_at', { ascending: false }).limit(100);
+      var q = db.from('posts').select('id, title, images, created_at, character_id').eq('author', ownerId).order('created_at', { ascending: false }).limit(200);
       q = charId ? q.eq('character_id', charId) : q.is('character_id', null);
-      var posts = (await q).data || [];
-      posts.forEach(function (p) { (Array.isArray(p.images) ? p.images : []).forEach(function (u) { if (typeof u === 'string' && /^https?:\/\//.test(u)) items.push({ type: 'pic', url: u, at: p.created_at, label: 'From the blog entry "' + p.title + '"' }); }); });
+      ((await q).data || []).forEach(function (p) { (Array.isArray(p.images) ? p.images : []).forEach(function (u) {
+        if (typeof u === 'string' && /^https?:\/\//.test(u)) items.push({ type: 'pic', url: u, at: p.created_at, label: 'From the blog entry "' + p.title + '"', post: p.id });
+      }); });
     } catch (e) {}
     if (!charId) try {
       var sr = await db.storage.from(SONG_BUCKET).list(ownerId, { limit: 20, sortBy: { column: 'created_at', order: 'desc' } });
@@ -765,31 +944,100 @@
       });
     } catch (e) {}
     var seen = {};
-    items = items.filter(function (it) { if (seen[it.url]) return false; seen[it.url] = 1; return true; })
+    return items.filter(function (it) { if (seen[it.url]) return false; seen[it.url] = 1; return true; })
       .sort(function (a, b) { return String(b.at || '').localeCompare(String(a.at || '')); });
-    var grid = el('div', { class: 'os-media' }), SHOW = 9;
-    function tile(it) {
-      var tip = it.label + (it.at ? ', ' + day(it.at) : '');
-      if (it.type === 'song') return el('button', { type: 'button', class: 'os-media-song', title: 'Play ' + it.label + ' (' + tip + ')', onclick: function () {
-        var M = window.TerranaMusic; if (!M) return; M.unlock(); M.playUrl(it.url, it.label);
-      } }, [el('span', { class: 'os-media-note', 'aria-hidden': 'true', text: '♫' }), el('span', { class: 'os-media-name', text: it.label })]);
-      return el('a', { class: 'os-media-pic', href: it.url, target: '_blank', rel: 'noopener', title: tip }, [el('img', { src: it.url, alt: tip, loading: 'lazy' })]);
-    }
-    function draw(all) {
-      grid.textContent = '';
-      (all ? items : items.slice(0, SHOW)).forEach(function (it) { grid.appendChild(tile(it)); });
-    }
-    draw(false);
-    var inner = items.length ? [grid] : [el('p', { class: 'os-hint', text: 'Nothing uploaded yet.' })];
-    if (items.length > SHOW) {
-      var more = el('button', { type: 'button', class: 'os-more', text: 'Show all ' + items.length, onclick: function () {
-        var all = more.getAttribute('aria-expanded') !== 'true'; draw(all);
-        more.setAttribute('aria-expanded', String(all)); more.textContent = all ? 'Show fewer' : 'Show all ' + items.length;
-      } });
-      more.setAttribute('aria-expanded', 'false');
-      inner.push(more);
-    }
+  }
+  function mediaLink(username, charId) { return 'media.html?' + (charId ? 'c=' + encodeURIComponent(charId) : 'u=' + encodeURIComponent(username)); }
+  function playSong(it) { var M = window.TerranaMusic; if (!M) return; M.unlock(); M.playUrl(it.url, it.label); }
+  function mediaTile(it, onPic) {
+    var tip = it.label + (it.at ? ', ' + day(it.at) : '');
+    if (it.type === 'song') return el('button', { type: 'button', class: 'os-media-song', title: 'Play ' + it.label + ' (' + tip + ')', onclick: function () { playSong(it); } },
+      [el('span', { class: 'os-media-note', 'aria-hidden': 'true', text: '♫' }), el('span', { class: 'os-media-name', text: it.label })]);
+    var a = el('a', { class: 'os-media-pic', href: it.url, target: '_blank', rel: 'noopener', title: tip }, [el('img', { src: it.url, alt: tip, loading: 'lazy' })]);
+    if (onPic) a.addEventListener('click', function (e) { if (e.ctrlKey || e.metaKey || e.shiftKey) return; e.preventDefault(); onPic(it); });
+    return a;
+  }
+  // The short version on a profile: the 5 newest things, and a link to the full Media page
+  async function mediaBox(title, ownerId, charId, theme, username) {
+    var items = await mediaItems(ownerId, charId, theme), href = mediaLink(username, charId);
+    var grid = el('div', { class: 'os-media os-media-mini' });
+    items.slice(0, 5).forEach(function (it) { grid.appendChild(mediaTile(it, function () { location.href = href + '#m' + items.indexOf(it); })); });
+    var inner = items.length ? [grid, el('a', { class: 'os-more', href: href, text: 'Show all ' + items.length })] : [el('p', { class: 'os-hint', text: 'Nothing uploaded yet.' })];
     return box(title + ' (' + items.length + ')', inner);
+  }
+  // A full-screen picture viewer with Previous and Next
+  function lightbox(list, start) {
+    var i = start, prevFocus = document.activeElement;
+    var img = el('img', { class: 'os-lb-img', alt: '' }), cap = el('div', { class: 'os-lb-cap' });
+    var box2 = el('div', { class: 'os-lb', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Picture viewer', tabindex: '-1' }, [
+      el('button', { type: 'button', class: 'os-lb-x', 'aria-label': 'Close', text: '×', onclick: close }),
+      el('button', { type: 'button', class: 'os-lb-nav prev', 'aria-label': 'Previous picture', text: '‹', onclick: function () { go(-1); } }),
+      el('figure', {}, [img, cap]),
+      el('button', { type: 'button', class: 'os-lb-nav next', 'aria-label': 'Next picture', text: '›', onclick: function () { go(1); } })
+    ]);
+    function show() {
+      var it = list[i]; img.src = it.url; img.alt = it.label;
+      cap.textContent = '';
+      cap.appendChild(document.createTextNode(it.label + (it.at ? ', ' + day(it.at) : '') + '  (' + (i + 1) + ' of ' + list.length + ')'));
+      cap.appendChild(el('a', { href: it.url, target: '_blank', rel: 'noopener', text: 'Open full size' }));
+    }
+    function go(d) { i = (i + d + list.length) % list.length; show(); }
+    function key(e) { if (e.key === 'Escape') close(); else if (e.key === 'ArrowLeft') go(-1); else if (e.key === 'ArrowRight') go(1); }
+    function close() { document.removeEventListener('keydown', key); box2.remove(); if (prevFocus && prevFocus.focus) prevFocus.focus(); }
+    box2.addEventListener('click', function (e) { if (e.target === box2) close(); });
+    document.addEventListener('keydown', key);
+    show(); document.body.appendChild(box2); box2.focus();
+  }
+  // The full Media page (opened from a profile picture or Show all)
+  async function mediaPage(main) {
+    var cid = qs.get('c'), uname = qs.get('u'), ownerId, name, back, theme, picUrl, username;
+    if (cid) {
+      var cp = await must(db.from('character_pages').select('*').eq('id', cid).maybeSingle());
+      if (!cp) { main.appendChild(box('Not found', [el('p', { text: 'That character page does not exist.' })])); return; }
+      ownerId = cp.owner; name = (cp.details && cp.details.display_name) || cp.name; back = cLink(cid); theme = cp.theme; picUrl = cp.pic_url;
+    } else {
+      uname = uname || (me && me.username);
+      var prof = uname ? await must(db.from('profiles').select('id, username').eq('username', uname).maybeSingle()) : null;
+      if (!prof) { main.appendChild(box('Not found', [el('p', { text: 'No player has that username.' })])); return; }
+      var pg = (await must(db.from('player_pages').select('*').eq('id', prof.id).maybeSingle())) || {};
+      ownerId = prof.id; username = prof.username; name = pg.display_name || prof.username; back = uLink(prof.username); theme = pg.theme; picUrl = pg.pic_url;
+    }
+    document.title = name + '’s Media | OurSpace';
+    applyTheme(theme);
+    var items = await mediaItems(ownerId, cid, theme), filter = 'all';
+    var pics = items.filter(function (x) { return x.type === 'pic'; }), songs = items.filter(function (x) { return x.type === 'song'; });
+    var col = el('div', { class: 'os-col os-mediapage' });
+    col.appendChild(el('section', { class: 'os-box' }, [el('div', { class: 'in os-media-top' }, [
+      el('a', { href: back, class: 'os-media-me' }, [pic(picUrl, name)]),
+      el('div', {}, [el('h1', { class: 'os-name', text: name + '’s Media' }),
+        el('p', { class: 'os-meta', text: pics.length + ' picture' + (pics.length === 1 ? '' : 's') + (cid ? '' : ', ' + songs.length + ' song' + (songs.length === 1 ? '' : 's')) + '. Newest first.' }),
+        el('a', { class: 'os-btn', href: back, text: 'Back to ' + name + '’s Page' })])
+    ])]));
+    var tabs = el('div', { class: 'os-media-tabs', role: 'group', 'aria-label': 'Show' }), grid = el('div', { class: 'os-media os-media-full' });
+    function tab(id, label) {
+      return el('button', { type: 'button', class: 'os-btn', 'aria-pressed': String(filter === id), text: label, onclick: function () { filter = id; drawTabs(); draw(); } });
+    }
+    function drawTabs() {
+      tabs.textContent = '';
+      tabs.appendChild(tab('all', 'Everything (' + items.length + ')'));
+      tabs.appendChild(tab('pic', 'Pictures (' + pics.length + ')'));
+      if (!cid) tabs.appendChild(tab('song', 'Music (' + songs.length + ')'));
+    }
+    function draw() {
+      grid.textContent = '';
+      var list = filter === 'all' ? items : items.filter(function (x) { return x.type === filter; });
+      if (!list.length) { grid.appendChild(el('p', { class: 'os-hint', text: 'Nothing here yet.' })); return; }
+      list.forEach(function (it) {
+        var cap = [el('span', { text: it.post ? 'Blog entry' : it.type === 'song' ? 'Song' : it.label }), el('small', { text: it.at ? day(it.at) : '' })];
+        if (it.post) cap[0] = el('a', { href: (cid ? cLink(cid) : uLink(username)) + '#post-' + it.post, text: it.label.replace(/^From the blog entry /, '') });
+        grid.appendChild(el('figure', { class: 'os-media-item', id: 'm' + items.indexOf(it) }, [mediaTile(it, function (x) { lightbox(pics, pics.indexOf(x)); }), el('figcaption', {}, cap)]));
+      });
+    }
+    drawTabs(); draw();
+    col.appendChild(box('Uploads', [tabs, grid]));
+    main.appendChild(col);
+    var m = /^#m(\d+)$/.exec(location.hash);
+    if (m && items[+m[1]]) { if (items[+m[1]].type === 'pic') lightbox(pics, pics.indexOf(items[+m[1]])); else { var f = document.getElementById('m' + m[1]); if (f) f.scrollIntoView({ block: 'center' }); } }
   }
 
   // ---------- Character page ----------
@@ -810,7 +1058,7 @@
     main.appendChild(el('div', { class: 'os-cols' }, [left, right]));
     left.appendChild(el('section', { class: 'os-box' }, [el('div', { class: 'in' }, [
       el('h1', { class: 'os-name', text: d.display_name || cp.name }),
-      el('div', { class: 'os-profile' }, [pic(cp.pic_url, cp.name), el('div', {}, [
+      el('div', { class: 'os-profile' }, [el('a', { href: mediaLink(null, cp.id), class: 'os-pic-link', title: 'See ' + cp.name + '’s media' }, [pic(cp.pic_url, cp.name)]), el('div', {}, [
         cp.tagline ? el('p', { class: 'os-tag', text: '"' + cp.tagline + '"' }) : null,
         cp.mood ? el('p', { class: 'os-meta' }, [el('strong', { text: 'Mood: ' }), cp.mood]) : null,
         el('p', { class: 'os-meta' }, ['Played by ', el('a', { href: uLink(owner.username), text: owner.username })]),
@@ -823,12 +1071,12 @@
       !mine && rel === 'friends' ? el('a', { class: 'os-btn go', href: 'messages.html?to=' + encodeURIComponent(owner.username) + '&tc=' + encodeURIComponent(id), text: 'Send ' + cp.name + ' a Message' }) : null,
       !mine && me && rel !== 'friends' ? el('p', { class: 'os-hint' }, ['Become friends with ', el('a', { href: uLink(owner.username), text: owner.username }), ' to message their characters.']) : null
     ])]));
-    left.appendChild(await mediaBox(cp.name + '’s Media', cp.owner, id, cp.theme));
     var sbc = songBox(cp.theme, d.display_name || cp.name) || radioBox(); if (sbc) left.appendChild(sbc);
     left.appendChild(box('Details', [infoTable([['Heritage', d.heritage], ['Past Life', d.past_life], ['Party', d.party], ['Rank', d.rank], ['Location', d.location],
       ['Age', d.age], ['Birthday', d.birthday], ['Star Sign', d.star_sign], ['Height', d.height], ['Hair', d.hair], ['Eyes', d.eyes], ['Relationship', d.relationship],
       ['Likes', d.likes], ['Dislikes', d.dislikes], ['Favorite Food', d.fav_food], ['Fear', d.fear]])]));
     left.appendChild(box('Inventory', [el('div', { class: 'body', style: 'white-space:pre-wrap', text: d.inventory || 'Empty pockets.' })]));
+    left.appendChild(await mediaBox(cp.name + '’s Media', cp.owner, id, cp.theme));
     right.appendChild(box('About ' + cp.name, [el('div', { class: 'body', style: 'white-space:pre-wrap', text: cp.about || (mine ? 'Write about your character on the Edit page.' : '') }),
       d.who_to_meet ? el('h3', { text: 'Who I’d like to meet' }) : null, d.who_to_meet ? el('div', { class: 'body', style: 'white-space:pre-wrap', text: d.who_to_meet }) : null], 'orange'));
     right.appendChild(await top8Box(cp.name + '’s Top 8', cp.top8 || [], mine ? 'Pick this character’s Top 8 on the Edit page.' : 'No Top 8 yet.'));
@@ -1326,13 +1574,18 @@
     main.appendChild(col);
     if (location.hash) { var open = document.getElementById(location.hash.slice(1)); if (open && open.tagName === 'DETAILS') open.open = true; }
   }
-  var PAGES = { home: home, user: userPage, char: charPage, edit: editPage, mail: mailPage, faq: faqPage };
+  var PAGES = { home: home, user: userPage, char: charPage, edit: editPage, mail: mailPage, faq: faqPage, media: mediaPage };
   A.currentPlayer().then(async function (p) {
     me = p;
     await shell();
     var main = $('os-main');
     main.textContent = '';
-    try { await PAGES[page](main); }
+    try {
+      await PAGES[page](main);
+      // a link to one entry or comment (from a notification) scrolls to it and flashes it
+      var target = location.hash && /^#(post|comment)-[0-9a-f-]+$/.test(location.hash) && document.getElementById(location.hash.slice(1));
+      if (target) { target.scrollIntoView({ block: 'center' }); target.classList.add('os-flash'); }
+    }
     catch (e) { main.appendChild(box('Something went wrong', [el('p', { text: oops(e) }), el('p', { class: 'os-hint', text: 'If this keeps happening, OurSpace may not be set up on the server yet.' })])); }
   }).catch(function () {
     $('os-main').textContent = 'Could not reach the server. Try refreshing the page.';
