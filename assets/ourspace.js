@@ -720,6 +720,7 @@
       mine ? el('a', { class: 'os-btn go', href: 'edit.html', text: 'Edit My Page' }) : friendButtons(prof.id, rel, 'messages.html?to=' + encodeURIComponent(prof.username)),
       !mine && me ? borrowBtn(pg.theme) : null
     ])]));
+    left.appendChild(await mediaBox(prof.username + '’s Media', prof.id, null, pg.theme));
     var sbx = songBox(pg.theme, pg.display_name || prof.username) || radioBox(); if (sbx) left.appendChild(sbx);
     left.appendChild(box(prof.username + '’s Interests', [infoTable([['General', it.general], ['Music', it.music], ['Heroes', it.heroes], ['Games', it.games], ['Groups', it.groups]])]));
     var cl = el('ul', { class: 'os-list' });
@@ -733,6 +734,62 @@
     t8.querySelector('.in').insertBefore(el('p', {}, [el('strong', { text: prof.username + ' has ' + fids.length + ' friend' + (fids.length === 1 ? '' : 's') + '.' })]), t8.querySelector('.in').firstChild);
     right.appendChild(t8);
     right.appendChild(await postsBox(prof.username + '’s Blog', prof.id, null, mine));
+  }
+
+  // ---------- Media panel ----------
+  // Everything a person (or one of their characters) has uploaded that the viewer is allowed to see, newest first:
+  // profile pictures, background pictures, pictures from blog entries the viewer can read, and (on player pages) their songs.
+  function picBase() { return db.storage.from('ourspace').getPublicUrl('x').data.publicUrl.replace(/x$/, ''); }
+  async function mediaBox(title, ownerId, charId, theme) {
+    var items = [], base = picBase(), bgNow = theme && theme.bgImage;
+    try {
+      var r = await db.storage.from('ourspace').list(ownerId, { limit: 300, sortBy: { column: 'created_at', order: 'desc' } });
+      (r.data || []).forEach(function (f) {
+        if (!f.name || f.name === '.emptyFolderPlaceholder') return;
+        var url = base + ownerId + '/' + f.name, at = f.created_at || f.updated_at;
+        if (charId ? f.name.indexOf('char-' + charId + '-') === 0 : /^me-/.test(f.name)) items.push({ type: 'pic', url: url, at: at, label: 'Profile picture' });
+        else if (/^bg-/.test(f.name) && (!charId || url === bgNow)) items.push({ type: 'pic', url: url, at: at, label: 'Background picture' });
+      });
+    } catch (e) {}
+    try {
+      var q = db.from('posts').select('id, title, images, created_at').eq('author', ownerId).order('created_at', { ascending: false }).limit(100);
+      q = charId ? q.eq('character_id', charId) : q.is('character_id', null);
+      var posts = (await q).data || [];
+      posts.forEach(function (p) { (Array.isArray(p.images) ? p.images : []).forEach(function (u) { if (typeof u === 'string' && /^https?:\/\//.test(u)) items.push({ type: 'pic', url: u, at: p.created_at, label: 'From the blog entry "' + p.title + '"' }); }); });
+    } catch (e) {}
+    if (!charId) try {
+      var sr = await db.storage.from(SONG_BUCKET).list(ownerId, { limit: 20, sortBy: { column: 'created_at', order: 'desc' } });
+      (sr.data || []).forEach(function (f) {
+        if (!f.name || f.name === '.emptyFolderPlaceholder') return;
+        items.push({ type: 'song', url: songBase() + ownerId + '/' + f.name, at: f.created_at, label: f.name.replace(/^\d+-/, '').replace(/\.[a-z0-9]+$/i, '').replace(/[-_]+/g, ' ') });
+      });
+    } catch (e) {}
+    var seen = {};
+    items = items.filter(function (it) { if (seen[it.url]) return false; seen[it.url] = 1; return true; })
+      .sort(function (a, b) { return String(b.at || '').localeCompare(String(a.at || '')); });
+    var grid = el('div', { class: 'os-media' }), SHOW = 9;
+    function tile(it) {
+      var tip = it.label + (it.at ? ', ' + day(it.at) : '');
+      if (it.type === 'song') return el('button', { type: 'button', class: 'os-media-song', title: 'Play ' + it.label + ' (' + tip + ')', onclick: function () {
+        var M = window.TerranaMusic; if (!M) return; M.unlock(); M.playUrl(it.url, it.label);
+      } }, [el('span', { class: 'os-media-note', 'aria-hidden': 'true', text: '♫' }), el('span', { class: 'os-media-name', text: it.label })]);
+      return el('a', { class: 'os-media-pic', href: it.url, target: '_blank', rel: 'noopener', title: tip }, [el('img', { src: it.url, alt: tip, loading: 'lazy' })]);
+    }
+    function draw(all) {
+      grid.textContent = '';
+      (all ? items : items.slice(0, SHOW)).forEach(function (it) { grid.appendChild(tile(it)); });
+    }
+    draw(false);
+    var inner = items.length ? [grid] : [el('p', { class: 'os-hint', text: 'Nothing uploaded yet.' })];
+    if (items.length > SHOW) {
+      var more = el('button', { type: 'button', class: 'os-more', text: 'Show all ' + items.length, onclick: function () {
+        var all = more.getAttribute('aria-expanded') !== 'true'; draw(all);
+        more.setAttribute('aria-expanded', String(all)); more.textContent = all ? 'Show fewer' : 'Show all ' + items.length;
+      } });
+      more.setAttribute('aria-expanded', 'false');
+      inner.push(more);
+    }
+    return box(title + ' (' + items.length + ')', inner);
   }
 
   // ---------- Character page ----------
@@ -766,6 +823,7 @@
       !mine && rel === 'friends' ? el('a', { class: 'os-btn go', href: 'messages.html?to=' + encodeURIComponent(owner.username) + '&tc=' + encodeURIComponent(id), text: 'Send ' + cp.name + ' a Message' }) : null,
       !mine && me && rel !== 'friends' ? el('p', { class: 'os-hint' }, ['Become friends with ', el('a', { href: uLink(owner.username), text: owner.username }), ' to message their characters.']) : null
     ])]));
+    left.appendChild(await mediaBox(cp.name + '’s Media', cp.owner, id, cp.theme));
     var sbc = songBox(cp.theme, d.display_name || cp.name) || radioBox(); if (sbc) left.appendChild(sbc);
     left.appendChild(box('Details', [infoTable([['Heritage', d.heritage], ['Past Life', d.past_life], ['Party', d.party], ['Rank', d.rank], ['Location', d.location],
       ['Age', d.age], ['Birthday', d.birthday], ['Star Sign', d.star_sign], ['Height', d.height], ['Hair', d.hair], ['Eyes', d.eyes], ['Relationship', d.relationship],

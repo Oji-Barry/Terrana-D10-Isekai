@@ -208,3 +208,12 @@ body[data-os] .mp-vismenu small { color: var(--os-link); }
 .os-faq-q summary:hover { color: var(--os-accent); }
 .os-faq-a { padding: 6px 0 2px 16px; line-height: 1.5; }
 .os-faq-a ul { margin: 4px 0 6px; padding-left: 18px; }
+
+/* Media panel */
+.os-media { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.os-media-pic, .os-media-song { display: block; aspect-ratio: 1; border: 1px solid var(--os-head); overflow: hidden; background: rgba(127, 127, 127, 0.12); }
+.os-media-pic img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.os-media-pic:hover, .os-media-pic:focus-visible, .os-media-song:hover, .os-media-song:focus-visible { outline: 2px solid var(--os-accent); outline-offset: 1px; }
+.os-media-song { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; padding: 4px; font: inherit; font-size: 11px; color: var(--os-link); cursor: pointer; text-align: center; }
+.os-media-note { font-size: 26px; line-height: 1; }
+.os-media-name { overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; word-break: break-word; }
