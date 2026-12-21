@@ -225,6 +225,7 @@ body[data-os] .mp-vismenu small { color: var(--os-link); }
 .os-media-item { margin: 0; min-width: 0; }
 .os-media-item figcaption { font-size: 11px; margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .os-media-item figcaption small { display: block; color: #666666; }
+.os-media-item figcaption .os-media-del { display: block; margin-top: 2px; font-size: 11px; }
 .os-media-top { display: flex; gap: 14px; align-items: center; }
 .os-media-me { width: 110px; flex: none; }
 .os-media-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }

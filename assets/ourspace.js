@@ -917,35 +917,71 @@
   // ---------- Media panel ----------
   // Everything a person (or one of their characters) has uploaded that the viewer is allowed to see, newest first:
   // profile pictures, background pictures, pictures from blog entries the viewer can read, and (on player pages) their songs.
+  // Items that are files on this site carry bucket and path, so the owner or the moderator can delete them.
+  // With manage on (the owner or the moderator looking at a player page), pictures left over from deleted or edited
+  // blog entries show up too, so they can be deleted.
   function picBase() { return db.storage.from('ourspace').getPublicUrl('x').data.publicUrl.replace(/x$/, ''); }
-  async function mediaItems(ownerId, charId, theme) {
-    var items = [], base = picBase(), bgNow = theme && theme.bgImage;
+  async function mediaItems(ownerId, charId, theme, manage) {
+    var items = [], base = picBase(), bgNow = theme && theme.bgImage && theme.bgImage.url, postFiles = [];
     try {
       var r = await db.storage.from('ourspace').list(ownerId, { limit: 300, sortBy: { column: 'created_at', order: 'desc' } });
       (r.data || []).forEach(function (f) {
         if (!f.name || f.name === '.emptyFolderPlaceholder') return;
-        var url = base + ownerId + '/' + f.name, at = f.created_at || f.updated_at;
-        if (charId ? f.name.indexOf('char-' + charId + '-') === 0 : /^me-/.test(f.name)) items.push({ type: 'pic', url: url, at: at, label: 'Profile picture' });
-        else if (/^bg-/.test(f.name) && (!charId || url === bgNow)) items.push({ type: 'pic', url: url, at: at, label: 'Background picture' });
+        var url = base + ownerId + '/' + f.name, at = f.created_at || f.updated_at, file = { bucket: 'ourspace', path: ownerId + '/' + f.name };
+        if (charId ? f.name.indexOf('char-' + charId + '-') === 0 : /^me-/.test(f.name)) items.push(Object.assign({ type: 'pic', url: url, at: at, label: 'Profile picture' }, file));
+        else if (/^bg-/.test(f.name) && (!charId || url === bgNow)) items.push(Object.assign({ type: 'pic', url: url, at: at, label: 'Background picture' }, file));
+        else if (/^post-/.test(f.name)) postFiles.push(Object.assign({ type: 'pic', url: url, at: at, label: 'Unused picture (its blog entry was deleted or changed)' }, file));
       });
     } catch (e) {}
     try {
       var q = db.from('posts').select('id, title, images, created_at, character_id').eq('author', ownerId).order('created_at', { ascending: false }).limit(200);
       q = charId ? q.eq('character_id', charId) : q.is('character_id', null);
       ((await q).data || []).forEach(function (p) { (Array.isArray(p.images) ? p.images : []).forEach(function (u) {
-        if (typeof u === 'string' && /^https?:\/\//.test(u)) items.push({ type: 'pic', url: u, at: p.created_at, label: 'From the blog entry "' + p.title + '"', post: p.id });
+        if (typeof u !== 'string' || !/^https?:\/\//.test(u)) return;
+        var it = { type: 'pic', url: u, at: p.created_at, label: 'From the blog entry "' + p.title + '"', post: p.id };
+        if (u.indexOf(base + ownerId + '/') === 0) { it.bucket = 'ourspace'; it.path = u.slice(base.length); }
+        items.push(it);
       }); });
+    } catch (e) {}
+    if (manage && !charId && postFiles.length) try {
+      // every picture in any of their entries (their characters' too) counts as used
+      var used = {};
+      ((await db.from('posts').select('images').eq('author', ownerId).limit(1000)).data || []).forEach(function (p) {
+        (Array.isArray(p.images) ? p.images : []).forEach(function (u) { used[u] = 1; });
+      });
+      postFiles.forEach(function (it) { if (!used[it.url]) items.push(it); });
     } catch (e) {}
     if (!charId) try {
       var sr = await db.storage.from(SONG_BUCKET).list(ownerId, { limit: 20, sortBy: { column: 'created_at', order: 'desc' } });
       (sr.data || []).forEach(function (f) {
         if (!f.name || f.name === '.emptyFolderPlaceholder') return;
-        items.push({ type: 'song', url: songBase() + ownerId + '/' + f.name, at: f.created_at, label: f.name.replace(/^\d+-/, '').replace(/\.[a-z0-9]+$/i, '').replace(/[-_]+/g, ' ') });
+        items.push({ type: 'song', url: songBase() + ownerId + '/' + f.name, at: f.created_at, label: f.name.replace(/^\d+-/, '').replace(/\.[a-z0-9]+$/i, '').replace(/[-_]+/g, ' '),
+          bucket: SONG_BUCKET, path: ownerId + '/' + f.name });
       });
     } catch (e) {}
     var seen = {};
     return items.filter(function (it) { if (seen[it.url]) return false; seen[it.url] = 1; return true; })
       .sort(function (a, b) { return String(b.at || '').localeCompare(String(a.at || '')); });
+  }
+  // Deletes an uploaded picture or song for good, then takes it off every page and blog entry that used it.
+  // The database only lets the owner or the moderator (the admin account) do either step.
+  async function deleteUpload(it) {
+    var r = await db.storage.from(it.bucket).remove([it.path]);
+    if (r.error) throw r.error;
+    if (!r.data || !r.data.length) throw new Error('That file could not be deleted. Only its owner or the moderator can delete it.');
+    await must(db.rpc('forget_upload', { bucket: it.bucket, path: it.path }));
+    if (me && it.path.split('/')[0] === me.id) {
+      // your own home page look is kept on your account, so clear it there too
+      var ht = await homeTheme();
+      if (ht && ((ht.bgImage && ht.bgImage.url === it.url) || (ht.song && ht.song.url === it.url))) {
+        if (ht.bgImage && ht.bgImage.url === it.url) delete ht.bgImage;
+        if (ht.song && ht.song.url === it.url) delete ht.song;
+        await db.auth.updateUser({ data: { os_home: ht } });
+      }
+    }
+    if (it.type === 'song' && window.TerranaMusic) {
+      try { await window.TerranaMusic.refreshUploads(); } catch (e) {}
+    }
   }
   function mediaLink(username, charId) { return 'media.html?' + (charId ? 'c=' + encodeURIComponent(charId) : 'u=' + encodeURIComponent(username)); }
   function playSong(it) { var M = window.TerranaMusic; if (!M) return; M.unlock(); M.playUrl(it.url, it.label); }
@@ -1004,14 +1040,20 @@
     }
     document.title = name + '’s Media | OurSpace';
     applyTheme(theme);
-    var items = await mediaItems(ownerId, cid, theme), filter = 'all';
+    var canManage = !!me && (me.id === ownerId || !!me.is_admin), isMod = canManage && me.id !== ownerId;
+    var items = await mediaItems(ownerId, cid, theme, canManage), filter = 'all';
     var pics = items.filter(function (x) { return x.type === 'pic'; }), songs = items.filter(function (x) { return x.type === 'song'; });
+    var countLine = el('p', { class: 'os-meta' }), msg = el('p', { class: 'os-msg', role: 'alert' });
+    function drawCount() { countLine.textContent = pics.length + ' picture' + (pics.length === 1 ? '' : 's') + (cid ? '' : ', ' + songs.length + ' song' + (songs.length === 1 ? '' : 's')) + '. Newest first.'; }
+    drawCount();
     var col = el('div', { class: 'os-col os-mediapage' });
     col.appendChild(el('section', { class: 'os-box' }, [el('div', { class: 'in os-media-top' }, [
       el('a', { href: back, class: 'os-media-me' }, [pic(picUrl, name)]),
       el('div', {}, [el('h1', { class: 'os-name', text: name + '’s Media' }),
-        el('p', { class: 'os-meta', text: pics.length + ' picture' + (pics.length === 1 ? '' : 's') + (cid ? '' : ', ' + songs.length + ' song' + (songs.length === 1 ? '' : 's')) + '. Newest first.' }),
-        el('a', { class: 'os-btn', href: back, text: 'Back to ' + name + '’s Page' })])
+        countLine,
+        el('a', { class: 'os-btn', href: back, text: 'Back to ' + name + '’s Page' }),
+        canManage ? el('p', { class: 'os-hint', text: isMod ? 'You are the moderator, so you can delete any of these. Use it for uploads that break the site rules.' : 'Use Delete under a picture or song to remove it for good. It also comes off any page or blog entry that shows it.' }) : null,
+        msg])
     ])]));
     var tabs = el('div', { class: 'os-media-tabs', role: 'group', 'aria-label': 'Show' }), grid = el('div', { class: 'os-media os-media-full' });
     function tab(id, label) {
@@ -1030,9 +1072,26 @@
       list.forEach(function (it) {
         var cap = [el('span', { text: it.post ? 'Blog entry' : it.type === 'song' ? 'Song' : it.label }), el('small', { text: it.at ? day(it.at) : '' })];
         if (it.post) cap[0] = el('a', { href: (cid ? cLink(cid) : uLink(username)) + '#post-' + it.post, text: it.label.replace(/^From the blog entry /, '') });
+        if (canManage && it.path) cap.push(el('button', { type: 'button', class: 'os-link-btn danger os-media-del', text: 'Delete', 'aria-label': 'Delete ' + it.label, onclick: function () { removeItem(it, this); } }));
         grid.appendChild(el('figure', { class: 'os-media-item', id: 'm' + items.indexOf(it) }, [mediaTile(it, function (x) { lightbox(pics, pics.indexOf(x)); }), el('figcaption', {}, cap)]));
       });
     }
+    async function removeItem(it, btn) {
+      var what = it.type === 'song' ? 'the song "' + it.label + '"' : 'this picture';
+      var q = isMod
+        ? 'Moderator delete: remove ' + what + ' from ' + name + '’s uploads for good?\n\nIt also comes off any page or blog entry that shows it. This can’t be undone.'
+        : 'Delete ' + what + ' for good?\n\nIt also comes off any page or blog entry that shows it' + (it.type === 'song' ? ', and stops being anyone’s profile song' : '') + '. This can’t be undone.';
+      if (!confirm(q)) return;
+      btn.disabled = true; say2('Deleting...');
+      try {
+        await deleteUpload(it);
+        items = items.filter(function (x) { return x !== it; });
+        pics = pics.filter(function (x) { return x !== it; }); songs = songs.filter(function (x) { return x !== it; });
+        drawCount(); drawTabs(); draw();
+        say2('Deleted.');
+      } catch (e) { btn.disabled = false; say2(oops(e), true); }
+    }
+    function say2(t, bad) { msg.textContent = t || ''; msg.classList.toggle('err', !!bad); }
     drawTabs(); draw();
     col.appendChild(box('Uploads', [tabs, grid]));
     main.appendChild(col);
@@ -1128,7 +1187,9 @@
           el('input', { id: 'f-upload', type: 'file', accept: 'image/*' }),
           el('p', { class: 'os-hint', text: 'JPG, PNG, WebP, or GIF. Big pictures are shrunk to fit. Animated GIFs stay animated (3 MB max).' }),
           field('f-pic', 'Or paste a picture web address (starts with https://)', row.pic_url, { max: 500, type: 'url', ph: 'https://' }),
-          el('button', { class: 'os-btn', type: 'button', id: 'pic-clear', text: 'Remove Picture' })
+          el('button', { class: 'os-btn', type: 'button', id: 'pic-clear', text: 'Remove Picture' }),
+          isHome ? null : el('p', { class: 'os-hint' }, ['Remove Picture only takes it off this page. To delete pictures you uploaded for good, open ',
+            el('a', { href: isChar ? mediaLink(null, cid) : mediaLink(me.username), text: isChar ? 'this character’s Media' : 'My Media' }), ' and use Delete.'])
         ])
       ]),
       el('p', { class: 'os-hint', text: 'Use a picture you made or have the right to share.' }),
@@ -1246,8 +1307,8 @@
     var songDel = el('button', { class: 'os-btn danger', type: 'button', text: 'Delete Upload', onclick: async function () {
       var v = songSel.value; if (v.indexOf('u:') !== 0) { say('song-msg', 'Pick one of your uploads first.', true); return; }
       var u = myUploads[+v.slice(2)]; if (!u || !confirm('Delete "' + u.title + '" for good?')) return;
-      var r = await db.storage.from(SONG_BUCKET).remove([u.url.slice(songBase().length)]);
-      if (r.error) { say('song-msg', oops(r.error), true); return; }
+      try { await deleteUpload({ type: 'song', url: u.url, bucket: SONG_BUCKET, path: u.url.slice(songBase().length) }); }
+      catch (e) { say('song-msg', oops(e), true); return; }
       if (song && song.url === u.url) song = null;
       await fillSongs(); say('song-msg', 'Deleted. Save Page if it was your song.');
     } });
