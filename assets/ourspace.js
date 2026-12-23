@@ -76,6 +76,20 @@
     return db.storage.from('ourspace').getPublicUrl(path).data.publicUrl;
   }
 
+  // Deletes an uploaded picture or song for good, then clears it from any page or blog entry still using it.
+  // The database only allows this for the person who uploaded it, or the Storyteller.
+  function canDelete(ownerId) { return !!me && (me.id === ownerId || !!me.is_admin); }
+  async function deleteUpload(url) {
+    var m = /\/storage\/v1\/object\/public\/(ourspace|ourspace-music)\/([^?#]+)$/.exec(url);
+    if (!m) throw new Error('That is not an OurSpace upload.');
+    await must(db.storage.from(m[1]).remove([decodeURIComponent(m[2])]));
+    await must(db.rpc('clear_deleted_media', { u: url }));   // stops with an error if the file is still there
+    if (m[1] === 'ourspace' && me && m[2].indexOf(me.id + '/') === 0) {   // my own home page look can use it too
+      var ht = await homeTheme();
+      if (ht && ht.bgImage && ht.bgImage.url === url) { delete ht.bgImage; await db.auth.updateUser({ data: { os_home: ht } }); }
+    }
+  }
+
   // ---------- page colors ----------
   var THEMES = {
     classic: { label: 'Classic', bg: '#e5e5e5', text: '#222222', link: '#003399', head: '#6699cc', headText: '#ffffff', box: '#ffffff', box2: '#d5e8fb', accent: '#ff9933', accent2: '#ffcc99' },
@@ -662,7 +676,9 @@
         el('button', { class: 'os-btn', type: 'button', text: 'Edit', onclick: function () { editing = true; render(); var t = art.querySelector('textarea'); if (t) t.focus(); } }),
         el('button', { class: 'os-btn danger', type: 'button', text: 'Delete', onclick: async function () {
           if (!confirm('Delete "' + p.title + '"?')) return;
-          try { await must(db.from('posts').delete().eq('id', p.id)); art.remove(); } catch (e) { alert(oops(e)); }
+          var old = (p.images || []).slice();
+          try { await must(db.from('posts').delete().eq('id', p.id)); art.remove(); } catch (e) { alert(oops(e)); return; }
+          for (var i = 0; i < old.length; i++) try { await deleteUpload(old[i]); } catch (e2) {}   // its pictures go with it
         } })
       ]));
     }
@@ -673,9 +689,21 @@
       var vi = el('select', { id: uid + '-v' }, [el('option', { value: 'public', text: 'Everyone' }), el('option', { value: 'friends', text: 'Friends only' }), el('option', { value: 'private', text: 'Only me' })]);
       vi.value = p.visibility;
       var msg = el('p', { class: 'os-msg', role: 'alert' });
+      // pictures: the x marks one for deletion, and nothing is deleted until Save Changes
+      var drop = {}, thumbs = el('div', { class: 'os-thumbs' });
+      (p.images || []).forEach(function (u, i) {
+        var cell = el('span', { class: 'os-thumb' }, [el('img', { src: u, alt: 'Picture ' + (i + 1) })]);
+        var xb = el('button', { type: 'button', class: 'os-x', onclick: function () { drop[u] = !drop[u]; mark(); } });
+        function mark() {
+          cell.classList.toggle('gone', !!drop[u]); xb.textContent = drop[u] ? 'Undo' : '×';
+          xb.setAttribute('aria-label', (drop[u] ? 'Keep picture ' : 'Delete picture ') + (i + 1)); xb.title = drop[u] ? 'Keep this picture' : 'Delete this picture';
+        }
+        mark(); cell.appendChild(xb); thumbs.appendChild(cell);
+      });
       var f = el('form', { class: 'os-form' }, [
         el('div', {}, [el('label', { for: uid + '-t', text: 'Title' }), ti]),
         el('div', {}, [el('label', { for: uid + '-b', text: 'Entry' }), bo]),
+        (p.images || []).length ? el('div', {}, [el('strong', { text: 'Pictures' }), el('p', { class: 'os-hint', text: 'Press × on any you want gone. They are deleted for good when you save.' }), thumbs]) : null,
         el('div', {}, [el('label', { for: uid + '-v', text: 'Who can read it' }), vi]),
         el('p', { class: 'os-hint', text: 'Changing the title or words marks the entry as edited, and anyone can click "(edited)" to see the earlier version.' }),
         msg,
@@ -687,9 +715,12 @@
         if (!t || !b) { msg.textContent = 'Give your entry a title and some words.'; msg.classList.add('err'); return; }
         var btn = f.querySelector('button[type=submit]'); btn.disabled = true; btn.textContent = 'Saving...';
         try {
-          var r = await must(db.from('posts').update({ title: t, body: b, visibility: vi.value }).eq('id', p.id).select('*').single());
+          var gone = (p.images || []).filter(function (u) { return drop[u]; }), upd = { title: t, body: b, visibility: vi.value };
+          if (gone.length) upd.images = p.images.filter(function (u) { return !drop[u]; });
+          var r = await must(db.from('posts').update(upd).eq('id', p.id).select('*').single());
           if (r) p = r;
           editing = false; render();
+          for (var i = 0; i < gone.length; i++) await deleteUpload(gone[i]).catch(function (e) { alert(oops(e)); });
         } catch (e) { btn.disabled = false; btn.textContent = 'Save Changes'; msg.textContent = oops(e); msg.classList.add('err'); }
       });
       return f;
@@ -919,7 +950,7 @@
   // profile pictures, background pictures, pictures from blog entries the viewer can read, and (on player pages) their songs.
   function picBase() { return db.storage.from('ourspace').getPublicUrl('x').data.publicUrl.replace(/x$/, ''); }
   async function mediaItems(ownerId, charId, theme) {
-    var items = [], base = picBase(), bgNow = theme && theme.bgImage;
+    var items = [], base = picBase(), bgNow = ((theme || {}).bgImage || {}).url, loose = [];
     try {
       var r = await db.storage.from('ourspace').list(ownerId, { limit: 300, sortBy: { column: 'created_at', order: 'desc' } });
       (r.data || []).forEach(function (f) {
@@ -927,12 +958,19 @@
         var url = base + ownerId + '/' + f.name, at = f.created_at || f.updated_at;
         if (charId ? f.name.indexOf('char-' + charId + '-') === 0 : /^me-/.test(f.name)) items.push({ type: 'pic', url: url, at: at, label: 'Profile picture' });
         else if (/^bg-/.test(f.name) && (!charId || url === bgNow)) items.push({ type: 'pic', url: url, at: at, label: 'Background picture' });
+        else if (/^post-/.test(f.name) && !charId && canDelete(ownerId)) loose.push({ type: 'pic', url: url, at: at, label: 'Not used anywhere', loose: true });
       });
     } catch (e) {}
     try {
       var q = db.from('posts').select('id, title, images, created_at, character_id').eq('author', ownerId).order('created_at', { ascending: false }).limit(200);
-      q = charId ? q.eq('character_id', charId) : q.is('character_id', null);
-      ((await q).data || []).forEach(function (p) { (Array.isArray(p.images) ? p.images : []).forEach(function (u) {
+      if (charId) q = q.eq('character_id', charId);
+      var pr = await q, used = {};
+      (pr.data || []).forEach(function (p) {
+        (Array.isArray(p.images) ? p.images : []).forEach(function (u) { used[u] = 1; });
+      });
+      // pictures left over from entries that are gone: only shown to people who can delete them
+      if (!pr.error && (pr.data || []).length < 200) loose.forEach(function (it) { if (!used[it.url]) items.push(it); });
+      (pr.data || []).filter(function (p) { return charId || !p.character_id; }).forEach(function (p) { (Array.isArray(p.images) ? p.images : []).forEach(function (u) {
         if (typeof u === 'string' && /^https?:\/\//.test(u)) items.push({ type: 'pic', url: u, at: p.created_at, label: 'From the blog entry "' + p.title + '"', post: p.id });
       }); });
     } catch (e) {}
@@ -1005,12 +1043,31 @@
     document.title = name + '’s Media | OurSpace';
     applyTheme(theme);
     var items = await mediaItems(ownerId, cid, theme), filter = 'all';
-    var pics = items.filter(function (x) { return x.type === 'pic'; }), songs = items.filter(function (x) { return x.type === 'song'; });
+    var pics, songs, mayDelete = canDelete(ownerId), meta = el('p', { class: 'os-meta' });
+    function sortOut() {
+      pics = items.filter(function (x) { return x.type === 'pic'; }); songs = items.filter(function (x) { return x.type === 'song'; });
+      meta.textContent = pics.length + ' picture' + (pics.length === 1 ? '' : 's') + (cid ? '' : ', ' + songs.length + ' song' + (songs.length === 1 ? '' : 's')) + '. Newest first.';
+    }
+    sortOut();
+    async function removeItem(it, btn) {
+      var what = it.type === 'song' ? 'the song "' + it.label + '"' : 'this picture';
+      if (!confirm('Delete ' + what + ' for good?' + (me.id !== ownerId ? ' It belongs to ' + name + '.' : '') + ' It will also be removed from any page or blog entry using it.')) return;
+      btn.disabled = true; btn.textContent = 'Deleting...';
+      try {
+        await deleteUpload(it.url);
+        items = items.filter(function (x) { return x !== it; });
+        if (it.url === picUrl) { picUrl = ''; mePic.textContent = ''; mePic.appendChild(pic('', name)); }
+        if (theme && theme.bgImage && theme.bgImage.url === it.url) { theme = Object.assign({}, theme); delete theme.bgImage; applyTheme(theme); }
+        sortOut(); drawTabs(); draw();
+      } catch (e) { btn.disabled = false; btn.textContent = 'Delete'; alert(oops(e)); }
+    }
+    var mePic = el('a', { href: back, class: 'os-media-me' }, [pic(picUrl, name)]);
     var col = el('div', { class: 'os-col os-mediapage' });
     col.appendChild(el('section', { class: 'os-box' }, [el('div', { class: 'in os-media-top' }, [
-      el('a', { href: back, class: 'os-media-me' }, [pic(picUrl, name)]),
+      mePic,
       el('div', {}, [el('h1', { class: 'os-name', text: name + '’s Media' }),
-        el('p', { class: 'os-meta', text: pics.length + ' picture' + (pics.length === 1 ? '' : 's') + (cid ? '' : ', ' + songs.length + ' song' + (songs.length === 1 ? '' : 's')) + '. Newest first.' }),
+        meta,
+        mayDelete ? el('p', { class: 'os-hint', text: me.id === ownerId ? 'Press Delete under anything you don’t want here anymore.' : 'You can delete anything here because you are the Storyteller.' }) : null,
         el('a', { class: 'os-btn', href: back, text: 'Back to ' + name + '’s Page' })])
     ])]));
     var tabs = el('div', { class: 'os-media-tabs', role: 'group', 'aria-label': 'Show' }), grid = el('div', { class: 'os-media os-media-full' });
@@ -1030,7 +1087,8 @@
       list.forEach(function (it) {
         var cap = [el('span', { text: it.post ? 'Blog entry' : it.type === 'song' ? 'Song' : it.label }), el('small', { text: it.at ? day(it.at) : '' })];
         if (it.post) cap[0] = el('a', { href: (cid ? cLink(cid) : uLink(username)) + '#post-' + it.post, text: it.label.replace(/^From the blog entry /, '') });
-        grid.appendChild(el('figure', { class: 'os-media-item', id: 'm' + items.indexOf(it) }, [mediaTile(it, function (x) { lightbox(pics, pics.indexOf(x)); }), el('figcaption', {}, cap)]));
+        grid.appendChild(el('figure', { class: 'os-media-item', id: 'm' + items.indexOf(it) }, [mediaTile(it, function (x) { lightbox(pics, pics.indexOf(x)); }), el('figcaption', {}, cap),
+          mayDelete ? el('button', { type: 'button', class: 'os-link-btn danger', text: 'Delete', 'aria-label': 'Delete ' + it.label, onclick: function (ev) { removeItem(it, ev.currentTarget); } }) : null]));
       });
     }
     drawTabs(); draw();
@@ -1246,10 +1304,9 @@
     var songDel = el('button', { class: 'os-btn danger', type: 'button', text: 'Delete Upload', onclick: async function () {
       var v = songSel.value; if (v.indexOf('u:') !== 0) { say('song-msg', 'Pick one of your uploads first.', true); return; }
       var u = myUploads[+v.slice(2)]; if (!u || !confirm('Delete "' + u.title + '" for good?')) return;
-      var r = await db.storage.from(SONG_BUCKET).remove([u.url.slice(songBase().length)]);
-      if (r.error) { say('song-msg', oops(r.error), true); return; }
+      try { await deleteUpload(u.url); } catch (e) { say('song-msg', oops(e), true); return; }
       if (song && song.url === u.url) song = null;
-      await fillSongs(); say('song-msg', 'Deleted. Save Page if it was your song.');
+      await fillSongs(); say('song-msg', 'Deleted.');
     } });
     fillSongs().catch(function () {});
     form.appendChild(el('fieldset', {}, [el('legend', { text: 'Profile Song' }),
@@ -1553,7 +1610,8 @@
         ['Can I write my own layout code, like old MySpace?', ['Yes. ', el('b', { text: 'Layout Code (CSS)' }), ' on Edit Page lets you restyle anything on your page. There are buttons that drop in fun examples to start from. Scripts are not allowed, and your code only changes your own page.']],
         ['I love someone’s layout. Can I use it?', ['Press ', el('b', { text: 'Use This Layout' }), ' on their page, or ask them for their layout code (it starts with OURSPACE:) and paste it under ', el('b', { text: 'Share a Layout' }), ' on Edit Page.']],
         ['Can I change how the home page looks?', ['Yes, just for you. On the home page, press ', el('b', { text: 'Edit My Home Page' }), '. Everyone else still sees the normal home page, and your profile keeps its own look.']],
-        ['How do I change my picture?', ['On Edit Page, under ', el('b', { text: 'Profile' }), ', upload a picture or paste a picture address. JPG, PNG, WebP or GIF, up to 3 MB. Big pictures are shrunk to fit.']]
+        ['How do I change my picture?', ['On Edit Page, under ', el('b', { text: 'Profile' }), ', upload a picture or paste a picture address. JPG, PNG, WebP or GIF, up to 3 MB. Big pictures are shrunk to fit.']],
+        ['How do I delete a picture or song I uploaded?', ['Click your profile picture to open your Media page and press ', el('b', { text: 'Delete' }), ' under it. To take one picture out of a blog entry, press ', el('b', { text: 'Edit' }), ' under the entry and press × on the picture. Deleting is for good. The Storyteller can also delete anything uploaded to the site.']]
       ]],
       ['Friends, Mail and Blogs', [
         ['How do I add a friend?', ['Go to their page and press ', el('b', { text: 'Add to Friends' }), '. They get a friend request on their home page. Once they accept, you can message each other and add each other to your Top 8.']],

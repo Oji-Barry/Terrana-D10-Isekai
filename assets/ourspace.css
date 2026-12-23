@@ -282,3 +282,9 @@ body[data-os] .mp-vismenu small { color: var(--os-link); }
 .os-note strong { color: #003399; }
 .os-note small { display: block; color: #777777; font-size: 11px; }
 @media (prefers-reduced-motion: reduce) { .os-flash { animation: none; } }
+
+/* Deleting uploads */
+.os-thumb { position: relative; display: inline-block; }
+.os-thumb .os-x { position: absolute; top: 2px; right: 2px; min-width: 24px; height: 24px; padding: 0 5px; border: 1px solid #ffffff; background: #b00000; color: #ffffff; font: bold 13px/1 Arial, sans-serif; cursor: pointer; }
+.os-thumb.gone img { opacity: 0.25; }
+.os-thumb.gone .os-x { background: #333333; }
