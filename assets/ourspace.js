@@ -46,7 +46,7 @@
   // ---------- picture uploads (Supabase Storage bucket "ourspace") ----------
   // Pictures are shrunk in the browser first so they load fast and fit the free storage.
   // Animated GIFs are kept as they are.
-  var MAX_BYTES = 3 * 1024 * 1024;
+  var MAX_BYTES = 15 * 1024 * 1024;
   function shrink(file, maxSide) {
     return new Promise(function (resolve, reject) {
       if (file.type === 'image/gif') { resolve({ blob: file, type: 'image/gif', ext: 'gif' }); return; }
@@ -69,7 +69,7 @@
   async function uploadPic(file, kind, maxSide) {
     if (!file || !/^image\//.test(file.type)) throw new Error('Choose a picture file (JPG, PNG, WebP, or GIF).');
     var out = await shrink(file, maxSide || 1200);
-    if (out.blob.size > MAX_BYTES) throw new Error('That picture is over 3 MB. Try a smaller one.');
+    if (out.blob.size > MAX_BYTES) throw new Error('That GIF is ' + (out.blob.size / 1048576).toFixed(1) + ' MB. The limit is 15 MB, so try a smaller or shorter one.');
     var path = me.id + '/' + kind + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8) + '.' + out.ext;
     var r = await db.storage.from('ourspace').upload(path, out.blob, { contentType: out.type, upsert: false });
     if (r.error) throw r.error;
@@ -1184,7 +1184,7 @@
         el('div', {}, [
           el('label', { for: 'f-upload', text: 'Upload a picture' }),
           el('input', { id: 'f-upload', type: 'file', accept: 'image/*' }),
-          el('p', { class: 'os-hint', text: 'JPG, PNG, WebP, or GIF. Big pictures are shrunk to fit. Animated GIFs stay animated (3 MB max).' }),
+          el('p', { class: 'os-hint', text: 'JPG, PNG, WebP, or GIF. Big pictures are shrunk to fit. Animated GIFs stay animated (15 MB max).' }),
           field('f-pic', 'Or paste a picture web address (starts with https://)', row.pic_url, { max: 500, type: 'url', ph: 'https://' }),
           el('button', { class: 'os-btn', type: 'button', id: 'pic-clear', text: 'Remove Picture' })
         ])
@@ -1412,7 +1412,7 @@
       el('p', { class: 'os-hint', text: 'Each theme comes with a matching pattern. Patterns: Hero Patterns by Steve Schoger (CC BY 4.0). Retro tiles: classic-wallpaper by Peter O. (Unlicense) and Background-Textures by John Galiszewski (MIT).' }),
       el('p', { class: 'os-hint', text: 'Change any color. The page shows it as you go.' }), colors]));
     form.appendChild(el('fieldset', {}, [el('legend', { text: 'Background Picture' }),
-      el('p', { class: 'os-hint', text: 'Your own picture behind the page. It replaces the theme’s background and pattern and leaves the rest of the theme alone. Animated GIFs work (up to 3 MB).' }),
+      el('p', { class: 'os-hint', text: 'Your own picture behind the page. It replaces the theme’s background and pattern and leaves the rest of the theme alone. Animated GIFs work (up to 15 MB).' }),
       el('div', {}, [el('label', { for: 'bg-up', text: 'Upload a picture' }), bgF]),
       el('div', {}, [el('label', { for: 'bg-url', text: 'Or a picture address' }), bgU]),
       el('div', {}, [el('label', { for: 'bg-mode', text: 'How it shows' }), bgM]), el('div', {}, [bgX]), bgMsg]));
@@ -1610,7 +1610,7 @@
         ['Can I write my own layout code, like old MySpace?', ['Yes. ', el('b', { text: 'Layout Code (CSS)' }), ' on Edit Page lets you restyle anything on your page. There are buttons that drop in fun examples to start from. Scripts are not allowed, and your code only changes your own page.']],
         ['I love someone’s layout. Can I use it?', ['Press ', el('b', { text: 'Use This Layout' }), ' on their page, or ask them for their layout code (it starts with OURSPACE:) and paste it under ', el('b', { text: 'Share a Layout' }), ' on Edit Page.']],
         ['Can I change how the home page looks?', ['Yes, just for you. On the home page, press ', el('b', { text: 'Edit My Home Page' }), '. Everyone else still sees the normal home page, and your profile keeps its own look.']],
-        ['How do I change my picture?', ['On Edit Page, under ', el('b', { text: 'Profile' }), ', upload a picture or paste a picture address. JPG, PNG, WebP or GIF, up to 3 MB. Big pictures are shrunk to fit.']],
+        ['How do I change my picture?', ['On Edit Page, under ', el('b', { text: 'Profile' }), ', upload a picture or paste a picture address. JPG, PNG, WebP or GIF. Big pictures are shrunk to fit, and animated GIFs can be up to 15 MB.']],
         ['How do I delete a picture or song I uploaded?', ['Click your profile picture to open your Media page and press ', el('b', { text: 'Delete' }), ' under it. To take one picture out of a blog entry, press ', el('b', { text: 'Edit' }), ' under the entry and press × on the picture. Deleting is for good. The Storyteller can also delete anything uploaded to the site.']]
       ]],
       ['Friends, Mail and Blogs', [
